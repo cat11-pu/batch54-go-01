@@ -1,7 +1,10 @@
 package task
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
@@ -17,8 +20,6 @@ const (
 )
 
 var (
-	errNotImplemented = errors.New("not implemented")
-
 	ErrInvalidUser         = errors.New("invalid user id")
 	ErrInvalidDevice       = errors.New("invalid device id")
 	ErrInvalidCredential   = errors.New("invalid credential id")
@@ -102,48 +103,256 @@ type RegistryState struct {
 type PasskeyRegistry struct {
 	mu    sync.Mutex
 	clock func() time.Time
+	// slots is keyed by the globally unique credential ID.
+	slots      map[string]CredentialSlot
+	challenges map[string]ChallengeRecord
 }
 
 // NewPasskeyRegistry builds a registry.
 func NewPasskeyRegistry(clock func() time.Time) *PasskeyRegistry {
-	return &PasskeyRegistry{clock: clock}
+	return &PasskeyRegistry{
+		clock:      clock,
+		slots:      make(map[string]CredentialSlot),
+		challenges: make(map[string]ChallengeRecord),
+	}
+}
+
+// randomToken returns a non-empty, unpredictable hex token.
+func randomToken() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		// crypto/rand failing is unrecoverable for security-sensitive state.
+		panic(err)
+	}
+	return hex.EncodeToString(buf)
 }
 
 // BeginRegister issues a one-time registration challenge.
 func (r *PasskeyRegistry) BeginRegister(userID, deviceID string, opts RegisterOptions) (Challenge, error) {
-	return Challenge{}, errNotImplemented
+	if userID == "" {
+		return Challenge{}, ErrInvalidUser
+	}
+	if deviceID == "" {
+		return Challenge{}, ErrInvalidDevice
+	}
+
+	now := r.clock()
+	challenge := Challenge{
+		ID:        randomToken(),
+		UserID:    userID,
+		DeviceID:  deviceID,
+		Value:     randomToken(),
+		State:     ChallengeStateIssued,
+		ExpiresAt: now.Add(ChallengeTTL),
+	}
+
+	r.mu.Lock()
+	r.challenges[challenge.ID] = ChallengeRecord{
+		ID:        challenge.ID,
+		UserID:    userID,
+		DeviceID:  deviceID,
+		SyncGroup: opts.SyncGroup,
+		State:     ChallengeStateIssued,
+		ExpiresAt: challenge.ExpiresAt,
+	}
+	r.mu.Unlock()
+
+	return challenge, nil
 }
 
 // FinishRegister consumes a challenge and stores an active credential slot.
 func (r *PasskeyRegistry) FinishRegister(challengeID string, att Attestation) (CredentialSlot, error) {
-	return CredentialSlot{}, errNotImplemented
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	record, ok := r.challenges[challengeID]
+	if !ok {
+		return CredentialSlot{}, ErrUnknownChallenge
+	}
+	if !r.clock().Before(record.ExpiresAt) {
+		return CredentialSlot{}, ErrChallengeExpired
+	}
+	if record.State != ChallengeStateIssued {
+		return CredentialSlot{}, ErrChallengeUsed
+	}
+	if att.CredentialID == "" {
+		return CredentialSlot{}, ErrInvalidCredential
+	}
+	if _, exists := r.slots[att.CredentialID]; exists {
+		return CredentialSlot{}, ErrCredentialReused
+	}
+	if !att.BackupEligible && att.BackupState {
+		return CredentialSlot{}, ErrBackupFlagMismatch
+	}
+
+	activeSlots := 0
+	for _, slot := range r.slots {
+		if slot.UserID == record.UserID && slot.State != SlotStateRevoked {
+			activeSlots++
+		}
+	}
+	if activeSlots >= MaxUserSlots {
+		return CredentialSlot{}, ErrSlotCapacity
+	}
+
+	now := r.clock()
+	slot := CredentialSlot{
+		UserID:         record.UserID,
+		DeviceID:       record.DeviceID,
+		CredentialID:   att.CredentialID,
+		SyncGroup:      record.SyncGroup,
+		BackupEligible: att.BackupEligible,
+		BackupState:    att.BackupState,
+		SignCount:      att.SignCount,
+		State:          SlotStateActive,
+		CreatedAt:      now,
+	}
+
+	// Challenge consumption and slot insertion happen in the same critical
+	// section so a concurrent FinishRegister can never write a second slot.
+	record.State = SlotStateAttested
+	r.challenges[challengeID] = record
+	r.slots[slot.CredentialID] = slot
+
+	return slot, nil
 }
 
 // List returns the active credential slots of a user ordered by registration time.
-func (r *PasskeyRegistry) List(userID string) []CredentialSlot { return nil }
+func (r *PasskeyRegistry) List(userID string) []CredentialSlot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	slots := make([]CredentialSlot, 0)
+	for _, slot := range r.slots {
+		if slot.UserID == userID && slot.State == SlotStateActive {
+			slots = append(slots, slot)
+		}
+	}
+	sort.Slice(slots, func(i, j int) bool {
+		if !slots[i].CreatedAt.Equal(slots[j].CreatedAt) {
+			return slots[i].CreatedAt.Before(slots[j].CreatedAt)
+		}
+		return slots[i].CredentialID < slots[j].CredentialID
+	})
+	return slots
+}
 
 // Get returns one credential slot of a user.
 func (r *PasskeyRegistry) Get(userID, credentialID string) (CredentialSlot, error) {
-	return CredentialSlot{}, errNotImplemented
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	slot, ok := r.slots[credentialID]
+	if !ok || slot.UserID != userID {
+		return CredentialSlot{}, ErrUnknownCredential
+	}
+	return slot, nil
 }
 
 // Revoke revokes one credential and reports the remaining sync group.
 func (r *PasskeyRegistry) Revoke(userID, credentialID string) (GroupDelta, error) {
-	return GroupDelta{}, errNotImplemented
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	slot, ok := r.slots[credentialID]
+	if !ok || slot.UserID != userID {
+		return GroupDelta{}, ErrUnknownCredential
+	}
+	if slot.State == SlotStateRevoked {
+		return GroupDelta{}, ErrCredentialRevoked
+	}
+
+	slot.State = SlotStateRevoked
+	r.slots[credentialID] = slot
+
+	remaining := make([]string, 0)
+	activeCount := 0
+	for _, other := range r.slots {
+		if other.UserID != userID || other.State == SlotStateRevoked {
+			continue
+		}
+		activeCount++
+		if other.SyncGroup == slot.SyncGroup {
+			remaining = append(remaining, other.CredentialID)
+		}
+	}
+	sort.Strings(remaining)
+
+	return GroupDelta{
+		UserID:      userID,
+		Revoked:     credentialID,
+		SyncGroup:   slot.SyncGroup,
+		Remaining:   remaining,
+		ActiveCount: activeCount,
+	}, nil
 }
 
 // Touch advances the signature counter of a credential.
 func (r *PasskeyRegistry) Touch(userID, credentialID string, signCount uint32) error {
-	return errNotImplemented
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	slot, ok := r.slots[credentialID]
+	if !ok || slot.UserID != userID {
+		return ErrUnknownCredential
+	}
+	if signCount <= slot.SignCount {
+		return ErrSignCountRegression
+	}
+
+	slot.SignCount = signCount
+	slot.LastUsedAt = r.clock()
+	r.slots[credentialID] = slot
+	return nil
 }
 
 // Count returns the number of active slots of a user.
-func (r *PasskeyRegistry) Count(userID string) int { return 0 }
+func (r *PasskeyRegistry) Count(userID string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	count := 0
+	for _, slot := range r.slots {
+		if slot.UserID == userID && slot.State == SlotStateActive {
+			count++
+		}
+	}
+	return count
+}
 
 // Snapshot returns a deep copy of the registry state.
 func (r *PasskeyRegistry) Snapshot() (RegistryState, error) {
-	return RegistryState{}, errNotImplemented
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	snapshot := RegistryState{
+		Slots:      make(map[string]CredentialSlot, len(r.slots)),
+		Challenges: make(map[string]ChallengeRecord, len(r.challenges)),
+	}
+	for credentialID, slot := range r.slots {
+		snapshot.Slots[credentialID] = slot
+	}
+	for challengeID, record := range r.challenges {
+		snapshot.Challenges[challengeID] = record
+	}
+	return snapshot, nil
 }
 
 // Restore replaces the registry state with a snapshot.
-func (r *PasskeyRegistry) Restore(s RegistryState) error { return errNotImplemented }
+func (r *PasskeyRegistry) Restore(s RegistryState) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	slots := make(map[string]CredentialSlot, len(s.Slots))
+	for credentialID, slot := range s.Slots {
+		slots[credentialID] = slot
+	}
+	challenges := make(map[string]ChallengeRecord, len(s.Challenges))
+	for challengeID, record := range s.Challenges {
+		challenges[challengeID] = record
+	}
+
+	r.slots = slots
+	r.challenges = challenges
+	return nil
+}
